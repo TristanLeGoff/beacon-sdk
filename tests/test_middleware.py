@@ -1,0 +1,452 @@
+"""Tests for BeaconMiddleware and serializer functions."""
+
+from __future__ import annotations
+
+import platform
+import socket
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.testclient import TestClient
+
+from beacon_sdk.dsn import Dsn
+from beacon_sdk.hub import Hub, HubConfig
+from beacon_sdk.middleware import BeaconMiddleware
+from beacon_sdk.serializer import (
+    _MAX_BODY_SIZE,
+    make_timestamp,
+    serialize_environment,
+    serialize_exception,
+    serialize_request,
+)
+from beacon_sdk.transport import Envelope
+from beacon_sdk.types import EnvironmentData, RequestData, StackFrame
+
+DSN = "http://localhost:8005/ingest/550e8400-e29b-41d4-a716-446655440000?key=testkey123"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def build_request(
+    method: str = "GET",
+    path: str = "/test",
+    headers: dict | None = None,
+    query_string: str = "",
+    body: bytes = b"",
+) -> Request:
+    """Build a Starlette Request for testing."""
+    scope = {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "query_string": query_string.encode(),
+        "headers": [
+            (k.lower().encode(), v.encode()) for k, v in (headers or {}).items()
+        ],
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": body}
+
+    return Request(scope, receive)
+
+
+def create_test_app() -> FastAPI:
+    """Create a minimal FastAPI app with BeaconMiddleware for testing."""
+    app = FastAPI()
+    app.add_middleware(BeaconMiddleware)
+
+    @app.get("/ok")
+    async def ok():
+        return {"status": "ok"}
+
+    @app.get("/fail")
+    async def fail():
+        raise ValueError("something broke")
+
+    @app.post("/echo")
+    async def echo(request: Request):
+        body = await request.body()
+        return {"body": body.decode()}
+
+    return app
+
+
+@pytest.fixture()
+def mock_transport():
+    """Create a Hub with a mock transport and return the mock."""
+    hub = Hub.init(dsn=Dsn.parse(DSN), config=HubConfig(service="test-svc"))
+    mock = MagicMock()
+    mock.send = MagicMock()
+    hub.transport = mock
+    return mock
+
+
+# ---------------------------------------------------------------------------
+# serialize_exception() tests
+# ---------------------------------------------------------------------------
+
+
+class TestSerializeException:
+    def test_basic(self):
+        try:
+            raise ValueError("bad input")
+        except Exception as e:
+            exc_type, exc_value, frames = serialize_exception(e)
+
+        assert exc_type == "ValueError"
+        assert exc_value == "bad input"
+        assert len(frames) >= 1
+        assert frames[-1].function == "test_basic"
+
+    def test_type_name(self):
+        try:
+            raise KeyError("x")
+        except Exception as e:
+            exc_type, _, _ = serialize_exception(e)
+
+        assert exc_type == "KeyError"
+
+    def test_long_value_truncated(self):
+        try:
+            raise ValueError("x" * 3000)
+        except Exception as e:
+            _, exc_value, _ = serialize_exception(e)
+
+        assert len(exc_value) == 2048
+
+    def test_no_traceback(self):
+        exc = ValueError("no tb")
+        exc_type, exc_value, frames = serialize_exception(exc)
+
+        assert frames == []
+        assert exc_type == "ValueError"
+        assert exc_value == "no tb"
+
+    def test_nested_traceback(self):
+        def level_3():
+            raise RuntimeError("deep")
+
+        def level_2():
+            level_3()
+
+        def level_1():
+            level_2()
+
+        try:
+            level_1()
+        except Exception as e:
+            _, _, frames = serialize_exception(e)
+
+        function_names = [f.function for f in frames]
+        assert "level_1" in function_names
+        assert "level_2" in function_names
+        assert "level_3" in function_names
+        assert len(frames) >= 3
+
+    def test_frame_fields(self):
+        try:
+            raise TypeError("check fields")
+        except Exception as e:
+            _, _, frames = serialize_exception(e)
+
+        for frame in frames:
+            assert isinstance(frame, StackFrame)
+            assert isinstance(frame.file, str)
+            assert isinstance(frame.line, int)
+            assert frame.line > 0
+            assert isinstance(frame.function, str)
+            assert frame.locals is None
+
+
+# ---------------------------------------------------------------------------
+# serialize_request() tests
+# ---------------------------------------------------------------------------
+
+
+class TestSerializeRequest:
+    async def test_basic(self):
+        request = await build_request(
+            method="GET",
+            path="/test",
+            headers={"Content-Type": "application/json"},
+            query_string="page=1",
+        )
+        result = await serialize_request(request)
+
+        assert isinstance(result, RequestData)
+        assert result.method == "GET"
+        assert "/test" in result.url
+        assert result.query_string == "page=1"
+        assert result.headers["content-type"] == "application/json"
+
+    async def test_sanitizes_authorization(self):
+        request = await build_request(
+            headers={"Authorization": "Bearer secret123"},
+        )
+        result = await serialize_request(request)
+
+        assert result.headers["authorization"] == "[Filtered]"
+
+    async def test_sanitizes_cookie(self):
+        request = await build_request(
+            headers={"Cookie": "session=abc"},
+        )
+        result = await serialize_request(request)
+
+        assert result.headers["cookie"] == "[Filtered]"
+
+    async def test_sanitizes_x_api_key(self):
+        request = await build_request(
+            headers={"X-Api-Key": "secret"},
+        )
+        result = await serialize_request(request)
+
+        assert result.headers["x-api-key"] == "[Filtered]"
+
+    async def test_sanitizes_x_beacon_key(self):
+        request = await build_request(
+            headers={"X-Beacon-Key": "mykey"},
+        )
+        result = await serialize_request(request)
+
+        assert result.headers["x-beacon-key"] == "[Filtered]"
+
+    async def test_preserves_safe_headers(self):
+        request = await build_request(
+            headers={"Accept": "text/html", "User-Agent": "test"},
+        )
+        result = await serialize_request(request)
+
+        assert result.headers["accept"] == "text/html"
+        assert result.headers["user-agent"] == "test"
+
+    async def test_body_captured(self):
+        request = await build_request(
+            method="POST",
+            body=b'{"name": "test"}',
+        )
+        result = await serialize_request(request)
+
+        assert result.body == '{"name": "test"}'
+
+    async def test_body_skipped_when_too_large(self):
+        request = await build_request(
+            method="POST",
+            body=b"x" * (_MAX_BODY_SIZE + 1),
+        )
+        result = await serialize_request(request)
+
+        assert result.body is None
+
+    async def test_body_exactly_at_limit(self):
+        request = await build_request(
+            method="POST",
+            body=b"x" * _MAX_BODY_SIZE,
+        )
+        result = await serialize_request(request)
+
+        assert result.body == "x" * _MAX_BODY_SIZE
+
+    async def test_empty_query_string(self):
+        request = await build_request(method="GET")
+        result = await serialize_request(request)
+
+        assert result.query_string is None
+
+    async def test_post_method(self):
+        request = await build_request(method="POST", path="/api/data")
+        result = await serialize_request(request)
+
+        assert result.method == "POST"
+
+
+# ---------------------------------------------------------------------------
+# serialize_environment() tests
+# ---------------------------------------------------------------------------
+
+
+class TestSerializeEnvironment:
+    def test_returns_environment_data(self):
+        result = serialize_environment()
+        assert isinstance(result, EnvironmentData)
+
+    def test_python_version(self):
+        result = serialize_environment()
+        assert result.python_version == platform.python_version()
+
+    def test_os(self):
+        result = serialize_environment()
+        assert result.os == platform.system()
+
+    def test_hostname(self):
+        result = serialize_environment()
+        assert result.hostname == socket.gethostname()
+
+
+# ---------------------------------------------------------------------------
+# make_timestamp() tests
+# ---------------------------------------------------------------------------
+
+
+class TestMakeTimestamp:
+    def test_is_int(self):
+        result = make_timestamp()
+        assert isinstance(result, int)
+
+    def test_is_milliseconds(self):
+        result = make_timestamp()
+        assert result > 1_000_000_000_000
+
+    def test_is_recent(self):
+        result = make_timestamp()
+        now_ms = time.time() * 1000
+        assert abs(result - now_ms) < 1000
+
+
+# ---------------------------------------------------------------------------
+# BeaconMiddleware integration tests
+# ---------------------------------------------------------------------------
+
+
+class TestBeaconMiddleware:
+    def test_passthrough_when_hub_not_initialized(self):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/ok")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+
+    def test_passthrough_on_success(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/ok")
+
+        assert response.status_code == 200
+        mock_transport.send.assert_not_called()
+
+    def test_captures_exception(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        mock_transport.send.assert_called_once()
+        envelope = mock_transport.send.call_args[0][0]
+        assert isinstance(envelope, Envelope)
+        assert envelope.url == "http://localhost:8005/ingest/errors"
+
+    def test_exception_still_propagates(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/fail")
+
+        assert response.status_code == 500
+
+    def test_payload_structure(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        envelope = mock_transport.send.call_args[0][0]
+        payload = envelope.payload
+
+        assert payload["exception_type"] == "ValueError"
+        assert payload["exception_value"] == "something broke"
+        assert payload["level"] == "error"
+        assert "traceback" in payload
+        assert "request_data" in payload
+        assert "environment" in payload
+        assert "timestamp" in payload
+
+    def test_payload_has_request_data(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail?q=1")
+
+        envelope = mock_transport.send.call_args[0][0]
+        request_data = envelope.payload["request_data"]
+
+        assert request_data["method"] == "GET"
+        assert request_data["query_string"] == "q=1"
+        assert "/fail" in request_data["url"]
+
+    def test_payload_has_environment(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        envelope = mock_transport.send.call_args[0][0]
+        env = envelope.payload["environment"]
+
+        assert "python_version" in env
+        assert "os" in env
+        assert "hostname" in env
+        assert isinstance(env["python_version"], str) and env["python_version"]
+        assert isinstance(env["os"], str) and env["os"]
+        assert isinstance(env["hostname"], str) and env["hostname"]
+
+    def test_payload_has_traceback(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        envelope = mock_transport.send.call_args[0][0]
+        tb = envelope.payload["traceback"]
+
+        assert isinstance(tb, list)
+        assert len(tb) >= 1
+        for frame in tb:
+            assert "file" in frame
+            assert "line" in frame
+            assert "function" in frame
+
+    def test_payload_has_service(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        envelope = mock_transport.send.call_args[0][0]
+        assert envelope.payload["service"] == "test-svc"
+
+    def test_payload_service_none_when_not_configured(self):
+        hub = Hub.init(dsn=Dsn.parse(DSN), config=HubConfig())
+        mock = MagicMock()
+        mock.send = MagicMock()
+        hub.transport = mock
+
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        envelope = mock.send.call_args[0][0]
+        # to_dict() filters out None values, so "service" should be absent
+        assert "service" not in envelope.payload
+
+    def test_payload_timestamp_is_milliseconds(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/fail")
+
+        envelope = mock_transport.send.call_args[0][0]
+        assert isinstance(envelope.payload["timestamp"], int)
+        assert envelope.payload["timestamp"] > 1_000_000_000_000
+
+    def test_sdk_error_does_not_break_app(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with patch(
+            "beacon_sdk.middleware.serialize_exception",
+            side_effect=RuntimeError("SDK bug"),
+        ):
+            response = client.get("/fail")
+
+        # The original ValueError still propagated and resulted in a 500
+        assert response.status_code == 500

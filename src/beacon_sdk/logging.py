@@ -1,0 +1,112 @@
+"""Beacon SDK logging handler."""
+
+from __future__ import annotations
+
+import logging as _logging
+
+from beacon_sdk.breadcrumbs import add_breadcrumb
+from beacon_sdk.hub import Hub
+from beacon_sdk.transport import Envelope
+from beacon_sdk.types import LogEventPayload, to_dict
+
+# Standard LogRecord attributes that should NOT be included in "extra".
+# This is the set of attributes that exist on every LogRecord by default.
+_STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
+    _logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()
+) | frozenset({"message", "asctime"})
+
+
+class BeaconLogHandler(_logging.Handler):
+    """A logging.Handler that forwards log records to the Beacon platform.
+
+    Usage:
+        handler = BeaconLogHandler(level=logging.WARNING)
+        logging.getLogger().addHandler(handler)
+
+    The handler is safe from recursion: if httpx or the transport emits
+    log records during sending, those records are detected and skipped.
+    """
+
+    def __init__(self, level: int = _logging.WARNING) -> None:
+        super().__init__(level=level)
+        self._beacon_internal = False
+
+    def emit(self, record: _logging.LogRecord) -> None:
+        """Process a log record and send it to Beacon.
+
+        No-ops if:
+        - The SDK is not initialized (Hub.current() is None)
+        - We are already inside an emit() call (recursion guard)
+        """
+        # Anti-recursion guard: if we are already inside emit(), skip.
+        if self._beacon_internal:
+            return
+
+        hub = Hub.current()
+        if hub is None:
+            return
+
+        self._beacon_internal = True
+        try:
+            self._handle_record(hub, record)
+        except Exception:
+            # Never let the handler crash the host application.
+            # handleError is the standard logging.Handler fallback.
+            self.handleError(record)
+        finally:
+            self._beacon_internal = False
+
+    def _handle_record(self, hub: Hub, record: _logging.LogRecord) -> None:
+        """Build a LogEventPayload from the record and send it."""
+        payload = LogEventPayload(
+            level=record.levelname.lower(),
+            message=self.format(record),
+            timestamp=int(record.created * 1000),
+            service=hub.config.service,
+            logger_name=record.name,
+            extra=self._extract_extra(record),
+        )
+
+        envelope = Envelope(
+            url=hub.dsn.logs_url,
+            payload=to_dict(payload),
+        )
+        hub.transport.send(envelope)
+
+    @staticmethod
+    def _extract_extra(record: _logging.LogRecord) -> dict | None:
+        """Extract non-standard attributes from a LogRecord as the extra dict."""
+        extra = {}
+        for key, value in record.__dict__.items():
+            if key not in _STANDARD_LOG_RECORD_ATTRS and not key.startswith("_"):
+                extra[key] = value
+        return extra if extra else None
+
+
+class BreadcrumbLogHandler(_logging.Handler):
+    """A logging.Handler that only captures breadcrumbs (no server sends).
+
+    This handler runs at DEBUG level so that ALL log calls during a request
+    are recorded as breadcrumbs, regardless of the send-level threshold
+    configured on BeaconLogHandler.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=_logging.DEBUG)
+        self._beacon_internal = False
+
+    def emit(self, record: _logging.LogRecord) -> None:
+        if self._beacon_internal:
+            return
+        self._beacon_internal = True
+        try:
+            add_breadcrumb(
+                category="log",
+                message=record.getMessage(),
+                level=record.levelname.lower(),
+                data={"logger": record.name} if record.name != "root" else None,
+            )
+        except Exception:
+            self.handleError(record)
+        finally:
+            self._beacon_internal = False
