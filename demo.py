@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 import beacon_sdk
 import httpx
@@ -22,6 +22,7 @@ app = FastAPI()
 beacon_sdk.init(
     dsn="http://localhost:8005/ingest/f2c14a19-a8c6-4400-be87-7ef1426ef27b?key=f5068bac36653ae8104f67590def2574",
     service="demo-app",
+    capture_http_errors=True,
 )
 app.add_middleware(beacon_sdk.get_middleware())
 
@@ -29,6 +30,14 @@ app.add_middleware(beacon_sdk.get_middleware())
 @app.get("/ok")
 async def ok():
     return {"status": "ok"}
+
+
+@app.get("/users/{user_id}")
+async def get_user(user_id: int):
+    users = {1: "Alice", 2: "Bob"}
+    if user_id not in users:
+        raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+    return {"user": users[user_id]}
 
 
 @app.get("/error")

@@ -22,7 +22,7 @@ from beacon_sdk.serializer import (
     serialize_request,
 )
 from beacon_sdk.transport import Envelope
-from beacon_sdk.types import ErrorEventPayload, to_dict
+from beacon_sdk.types import ErrorEventPayload, LogEventPayload, to_dict
 
 
 class BeaconMiddleware(BaseHTTPMiddleware):
@@ -50,6 +50,8 @@ class BeaconMiddleware(BaseHTTPMiddleware):
         self._request_start = time.perf_counter()
         try:
             response = await call_next(request)
+            if self._should_capture_http_error(hub, response.status_code):
+                await self._capture_http_error(hub, request, response.status_code)
             return response
         except Exception as exc:
             await self._capture(hub, request, exc)
@@ -57,6 +59,58 @@ class BeaconMiddleware(BaseHTTPMiddleware):
         finally:
             clear_breadcrumbs(token)
             self._cached_body = None
+
+    @staticmethod
+    def _should_capture_http_error(hub: Hub, status_code: int) -> bool:
+        """Return True if the status code is a 4xx that should be captured."""
+        config = hub.config
+        return (
+            config.capture_http_errors
+            and 400 <= status_code < 500
+            and status_code not in config.http_error_exclude
+        )
+
+    async def _capture_http_error(
+        self,
+        hub: Hub,
+        request: Request,
+        status_code: int,
+    ) -> None:
+        """Capture a 4xx HTTP response as a log event.
+
+        Sends the request context to the logs ingestion endpoint so 4xx
+        errors appear in the log explorer. Must never raise.
+        """
+        try:
+            duration_ms = int((time.perf_counter() - self._request_start) * 1000)
+            request_data = await serialize_request(
+                request, cached_body=self._cached_body, duration_ms=duration_ms
+            )
+
+            route = request_data.route or request.url.path
+            message = f"HTTP {status_code} on {request.method} {route}"
+
+            payload = LogEventPayload(
+                level="warning",
+                message=message,
+                service=hub.config.service,
+                timestamp=make_timestamp(),
+                extra={
+                    "status_code": status_code,
+                    "method": request_data.method,
+                    "url": request_data.url,
+                    "route": request_data.route,
+                    "duration_ms": request_data.duration_ms,
+                },
+            )
+
+            envelope = Envelope(
+                url=hub.dsn.logs_url,
+                payload=to_dict(payload),
+            )
+            hub.transport.send(envelope)
+        except Exception:
+            pass
 
     async def _capture(
         self,

@@ -8,7 +8,7 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
 from starlette.testclient import TestClient
 
@@ -76,6 +76,26 @@ def create_test_app() -> FastAPI:
         body = await request.body()
         return {"body": body.decode()}
 
+    @app.get("/not-found")
+    async def not_found():
+        raise HTTPException(status_code=404, detail="Not found")
+
+    @app.get("/bad-request")
+    async def bad_request():
+        raise HTTPException(status_code=400, detail="Bad request")
+
+    @app.get("/unauthorized")
+    async def unauthorized():
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    @app.get("/forbidden")
+    async def forbidden():
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    @app.get("/gone")
+    async def gone():
+        raise HTTPException(status_code=410, detail="Gone")
+
     return app
 
 
@@ -83,6 +103,23 @@ def create_test_app() -> FastAPI:
 def mock_transport():
     """Create a Hub with a mock transport and return the mock."""
     hub = Hub.init(dsn=Dsn.parse(DSN), config=HubConfig(service="test-svc"))
+    mock = MagicMock()
+    mock.send = MagicMock()
+    hub.transport = mock
+    return mock
+
+
+@pytest.fixture()
+def mock_transport_with_http_errors():
+    """Create a Hub with capture_http_errors=True and a mock transport."""
+    hub = Hub.init(
+        dsn=Dsn.parse(DSN),
+        config=HubConfig(
+            service="test-svc",
+            capture_http_errors=True,
+            http_error_exclude=frozenset({401, 403}),
+        ),
+    )
     mock = MagicMock()
     mock.send = MagicMock()
     hub.transport = mock
@@ -504,3 +541,138 @@ class TestBeaconMiddleware:
 
         # The original ValueError still propagated and resulted in a 500
         assert response.status_code == 500
+
+
+# ---------------------------------------------------------------------------
+# HTTP 4xx capture tests
+# ---------------------------------------------------------------------------
+
+
+class TestHttpErrorCapture:
+    def test_4xx_not_captured_when_disabled(self, mock_transport):
+        """By default capture_http_errors=False, so 4xx are ignored."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/not-found")
+
+        assert response.status_code == 404
+        mock_transport.send.assert_not_called()
+
+    def test_404_captured_as_log_event(self, mock_transport_with_http_errors):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/not-found")
+
+        assert response.status_code == 404
+        mock_transport_with_http_errors.send.assert_called_once()
+        envelope = mock_transport_with_http_errors.send.call_args[0][0]
+        assert envelope.url == "http://localhost:8005/ingest/logs"
+        payload = envelope.payload
+        assert payload["level"] == "warning"
+        assert "404" in payload["message"]
+        assert payload["extra"]["status_code"] == 404
+
+    def test_400_captured(self, mock_transport_with_http_errors):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/bad-request")
+
+        assert response.status_code == 400
+        mock_transport_with_http_errors.send.assert_called_once()
+        envelope = mock_transport_with_http_errors.send.call_args[0][0]
+        assert envelope.payload["extra"]["status_code"] == 400
+
+    def test_410_captured(self, mock_transport_with_http_errors):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/gone")
+
+        assert response.status_code == 410
+        mock_transport_with_http_errors.send.assert_called_once()
+        envelope = mock_transport_with_http_errors.send.call_args[0][0]
+        assert envelope.payload["extra"]["status_code"] == 410
+
+    def test_401_excluded_by_default(self, mock_transport_with_http_errors):
+        """Auth errors (401) should be excluded from capture."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/unauthorized")
+
+        assert response.status_code == 401
+        mock_transport_with_http_errors.send.assert_not_called()
+
+    def test_403_excluded_by_default(self, mock_transport_with_http_errors):
+        """Auth errors (403) should be excluded from capture."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/forbidden")
+
+        assert response.status_code == 403
+        mock_transport_with_http_errors.send.assert_not_called()
+
+    def test_payload_contains_request_context(self, mock_transport_with_http_errors):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/not-found")
+
+        envelope = mock_transport_with_http_errors.send.call_args[0][0]
+        extra = envelope.payload["extra"]
+        assert extra["method"] == "GET"
+        assert "/not-found" in extra["url"]
+        assert isinstance(extra["duration_ms"], int)
+
+    def test_payload_has_service(self, mock_transport_with_http_errors):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/not-found")
+
+        envelope = mock_transport_with_http_errors.send.call_args[0][0]
+        assert envelope.payload["service"] == "test-svc"
+
+    def test_2xx_not_captured(self, mock_transport_with_http_errors):
+        """Successful responses should never be captured."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/ok")
+
+        assert response.status_code == 200
+        mock_transport_with_http_errors.send.assert_not_called()
+
+    def test_5xx_not_captured_as_http_error(self, mock_transport_with_http_errors):
+        """500s should be captured via _capture (exception), not _capture_http_error."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/fail")
+
+        assert response.status_code == 500
+        # The exception capture sends to /ingest/errors, not /ingest/logs
+        mock_transport_with_http_errors.send.assert_called_once()
+        envelope = mock_transport_with_http_errors.send.call_args[0][0]
+        assert envelope.url == "http://localhost:8005/ingest/errors"
+
+    def test_custom_exclude_set(self):
+        """Custom exclude set should override the default."""
+        hub = Hub.init(
+            dsn=Dsn.parse(DSN),
+            config=HubConfig(
+                service="test-svc",
+                capture_http_errors=True,
+                http_error_exclude=frozenset({404, 429}),
+            ),
+        )
+        mock = MagicMock()
+        mock.send = MagicMock()
+        hub.transport = mock
+
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+
+        # 404 is excluded in custom config
+        client.get("/not-found")
+        mock.send.assert_not_called()
+
+        # 401 is NOT excluded in custom config, so it should be captured
+        client.get("/unauthorized")
+        mock.send.assert_called_once()
+        envelope = mock.send.call_args[0][0]
+        assert envelope.payload["extra"]["status_code"] == 401

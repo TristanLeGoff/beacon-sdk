@@ -16,6 +16,10 @@ class HubConfig:
     max_queue_size: int = 1000
     batch_size: int = 50
     flush_interval: float = 5.0
+    capture_http_errors: bool = False
+    http_error_exclude: frozenset[int] = dataclasses.field(
+        default_factory=lambda: frozenset({401, 403})
+    )
 
 
 class Hub:

@@ -51,6 +51,8 @@ def init(
     batch_size: int = 50,
     flush_interval: float = 5.0,
     log_level: int = _logging.WARNING,
+    capture_http_errors: bool = False,
+    http_error_exclude: set[int] | frozenset[int] | None = None,
 ) -> None:
     """Initialize the Beacon SDK.
 
@@ -65,6 +67,9 @@ def init(
         batch_size: Events per flush batch. Default 50.
         flush_interval: Seconds between flush cycles. Default 5.0.
         log_level: Minimum logging level to capture. Default logging.WARNING.
+        capture_http_errors: Capture 4xx HTTP responses as log events. Default False.
+        http_error_exclude: Status codes to exclude from capture (e.g. auth errors).
+                            Default {401, 403}.
     """
     global _log_handler, _breadcrumb_handler
 
@@ -83,11 +88,15 @@ def init(
 
     parsed_dsn = Dsn.parse(dsn)
 
+    excluded = frozenset(http_error_exclude) if http_error_exclude is not None else frozenset({401, 403})
+
     config = HubConfig(
         service=service,
         max_queue_size=max_queue_size,
         batch_size=batch_size,
         flush_interval=flush_interval,
+        capture_http_errors=capture_http_errors,
+        http_error_exclude=excluded,
     )
 
     Hub.init(dsn=parsed_dsn, config=config)
