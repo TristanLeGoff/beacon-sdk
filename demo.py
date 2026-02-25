@@ -177,6 +177,8 @@ async def create_order(body: OrderRequest):
 
     # Step 3: stock verification
     check_stock(product, body.quantity)
+    
+    logging.warning("Start httpx")
 
     # Step 4: verify payment service reachability (generates HTTP breadcrumb)
     httpx.get("https://httpbin.org/status/200")

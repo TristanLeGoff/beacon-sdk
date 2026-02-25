@@ -157,7 +157,10 @@ def serialize_exception(
 
 
 async def serialize_request(
-    request: Request, *, cached_body: bytes | None = None
+    request: Request,
+    *,
+    cached_body: bytes | None = None,
+    duration_ms: int | None = None,
 ) -> RequestData:
     """Serialize a Starlette request into RequestData.
 
@@ -204,6 +207,7 @@ async def serialize_request(
         headers=headers,
         query_string=query_string,
         body=body,
+        duration_ms=duration_ms,
     )
 
 

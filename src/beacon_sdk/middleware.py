@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -46,6 +47,7 @@ class BeaconMiddleware(BaseHTTPMiddleware):
             self._cached_body = None
 
         token = start_request_breadcrumbs()
+        self._request_start = time.perf_counter()
         try:
             response = await call_next(request)
             return response
@@ -70,9 +72,10 @@ class BeaconMiddleware(BaseHTTPMiddleware):
         """
         try:
             # Serialize all components
+            duration_ms = int((time.perf_counter() - self._request_start) * 1000)
             exception_type, exception_value, frames = serialize_exception(exc)
             request_data = await serialize_request(
-                request, cached_body=self._cached_body
+                request, cached_body=self._cached_body, duration_ms=duration_ms
             )
             environment = serialize_environment()
 

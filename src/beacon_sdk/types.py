@@ -40,6 +40,7 @@ class RequestData:
     headers: dict[str, str] | None = None
     query_string: str | None = None
     body: str | None = None
+    duration_ms: int | None = None
 
 
 @dataclasses.dataclass(slots=True)
