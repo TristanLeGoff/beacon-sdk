@@ -83,12 +83,30 @@ class BeaconLogHandler(_logging.Handler):
         return extra if extra else None
 
 
+# Logger name prefixes whose debug/info output is pure noise for the
+# execution timeline.  The useful information (HTTP method, URL, status,
+# duration) is already captured by the httpx/requests/aiohttp integration
+# as a dedicated "http" breadcrumb, so we skip these to keep the timeline
+# readable.
+_IGNORED_LOGGER_PREFIXES: tuple[str, ...] = (
+    "httpx",
+    "httpcore",
+    "hpack",
+    "urllib3",
+)
+
+
 class BreadcrumbLogHandler(_logging.Handler):
     """A logging.Handler that only captures breadcrumbs (no server sends).
 
-    This handler runs at DEBUG level so that ALL log calls during a request
-    are recorded as breadcrumbs, regardless of the send-level threshold
-    configured on BeaconLogHandler.
+    This handler runs at DEBUG level so that ALL *application* log calls
+    during a request are recorded as breadcrumbs, regardless of the
+    send-level threshold configured on BeaconLogHandler.
+
+    Logs from HTTP transport libraries (httpx, httpcore, urllib3) are
+    filtered out because they are noisy internal details — the useful
+    HTTP information is already captured as ``category="http"``
+    breadcrumbs by the integrations.
     """
 
     def __init__(self) -> None:
@@ -97,6 +115,9 @@ class BreadcrumbLogHandler(_logging.Handler):
 
     def emit(self, record: _logging.LogRecord) -> None:
         if self._beacon_internal:
+            return
+        # Skip noisy library-internal loggers
+        if record.name.startswith(_IGNORED_LOGGER_PREFIXES):
             return
         self._beacon_internal = True
         try:

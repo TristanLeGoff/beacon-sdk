@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
 import beacon_sdk
+import httpx
 import logging
 import json
 
@@ -88,6 +89,7 @@ USERS_DB = {
 }
 
 
+@beacon_sdk.trace
 def lookup_user(user_id):
     user = USERS_DB[user_id]
     if not user["verified"]:
@@ -95,12 +97,14 @@ def lookup_user(user_id):
     return user
 
 
+@beacon_sdk.trace
 def resolve_product(product_id):
     if product_id not in PRODUCTS_DB:
         raise LookupError(f"Product with id={product_id} does not exist")
     return PRODUCTS_DB[product_id]
 
 
+@beacon_sdk.trace
 def check_stock(product, quantity):
     available = product["stock"]
     if available < quantity:
@@ -110,6 +114,7 @@ def check_stock(product, quantity):
         )
 
 
+@beacon_sdk.trace
 def apply_coupon(coupon_code, subtotal):
     if coupon_code not in COUPONS_DB:
         raise KeyError(f"Unknown coupon code: '{coupon_code}'")
@@ -173,22 +178,25 @@ async def create_order(body: OrderRequest):
     # Step 3: stock verification
     check_stock(product, body.quantity)
 
-    # Step 4: price calculation
+    # Step 4: verify payment service reachability (generates HTTP breadcrumb)
+    httpx.get("https://httpbin.org/status/200")
+
+    # Step 5: price calculation
     subtotal = round(product["price"] * body.quantity, 2)
 
-    # Step 5: coupon application
+    # Step 6: coupon application
     if body.coupon_code:
         subtotal = apply_coupon(body.coupon_code, subtotal)
 
-    # Step 6: shipping validation
+    # Step 7: shipping validation
     address = body.shipping_address or {"street": "1 Main St", "city": "Default", "zip": "00000", "country": "US"}
     validate_shipping_address(address)
 
-    # Step 7: shipping cost
+    # Step 8: shipping cost
     total_weight = body.quantity * 0.5
     shipping = compute_shipping_cost(address, total_weight)
     final_total = round(subtotal + shipping, 2)
 
-    # Step 8: finalize
+    # Step 9: finalize
     order = finalize_order(user, product, body.quantity, final_total, address)
     return {"status": "confirmed", "order": order}

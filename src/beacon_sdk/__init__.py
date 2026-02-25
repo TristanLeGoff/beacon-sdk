@@ -9,8 +9,10 @@ import time
 from beacon_sdk.breadcrumbs import add_breadcrumb  # noqa: F401 (re-exported)
 from beacon_sdk.dsn import Dsn, InvalidDsnError  # noqa: F401 (re-exported)
 from beacon_sdk.hub import Hub, HubConfig
+from beacon_sdk.integrations import setup_integrations, teardown_integrations
 from beacon_sdk.logging import BeaconLogHandler, BreadcrumbLogHandler
 from beacon_sdk.serializer import serialize_environment, serialize_exception
+from beacon_sdk.trace import trace  # noqa: F401 (re-exported)
 from beacon_sdk.transport import Envelope
 from beacon_sdk.types import (
     ErrorEventPayload,
@@ -25,6 +27,7 @@ __all__ = [
     "capture_exception",
     "capture_message",
     "add_breadcrumb",
+    "trace",
     "shutdown",
     "get_middleware",
     "__version__",
@@ -109,6 +112,9 @@ def init(
                     h.setLevel(prev_level)
         root_logger.setLevel(_logging.DEBUG)
 
+    # Install auto-detected integrations (httpx, requests, aiohttp, etc.)
+    setup_integrations()
+
 
 def capture_exception(exc: BaseException | None = None) -> None:
     """Capture an exception and send it to Beacon.
@@ -190,6 +196,9 @@ async def shutdown() -> None:
     transport. Safe to call multiple times or when SDK is not initialized.
     """
     global _log_handler, _breadcrumb_handler
+
+    # Tear down integrations (restore monkey-patches)
+    teardown_integrations()
 
     # Remove log handlers from root logger
     root_logger = _logging.getLogger()
