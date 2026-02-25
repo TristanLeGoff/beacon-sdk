@@ -6,12 +6,20 @@ import logging as _logging
 import sys
 import time
 
-from beacon_sdk.breadcrumbs import add_breadcrumb  # noqa: F401 (re-exported)
+from beacon_sdk.breadcrumbs import (
+    add_breadcrumb,  # noqa: F401 (re-exported)
+    get_breadcrumbs,
+    get_request_context,
+)
 from beacon_sdk.dsn import Dsn, InvalidDsnError  # noqa: F401 (re-exported)
 from beacon_sdk.hub import Hub, HubConfig
 from beacon_sdk.integrations import setup_integrations, teardown_integrations
 from beacon_sdk.logging import BeaconLogHandler, BreadcrumbLogHandler
-from beacon_sdk.serializer import serialize_environment, serialize_exception
+from beacon_sdk.serializer import (
+    serialize_environment,
+    serialize_exception,
+    serialize_request_sync,
+)
 from beacon_sdk.trace import trace  # noqa: F401 (re-exported)
 from beacon_sdk.transport import Envelope
 from beacon_sdk.types import (
@@ -131,6 +139,10 @@ def capture_exception(exc: BaseException | None = None) -> None:
     If exc is None, captures the current exception from sys.exc_info().
     No-op if the SDK is not initialized.
 
+    When called inside a request handled by BeaconMiddleware, the error
+    event automatically includes request context (method, URL, headers,
+    duration) and breadcrumbs (execution timeline).
+
     Args:
         exc: The exception to capture. If None, uses sys.exc_info().
     """
@@ -146,18 +158,37 @@ def capture_exception(exc: BaseException | None = None) -> None:
     else:
         exc_value = exc
 
-    # Serialize exception using Story 3's serializer
+    # Serialize exception
     exception_type, exception_value, frames = serialize_exception(exc_value)
 
     # Build environment data
     environment = serialize_environment()
+
+    # Enrich with request context + breadcrumbs if inside a request
+    request_data = None
+    breadcrumbs_list = None
+    req_ctx = get_request_context()
+    if req_ctx is not None:
+        try:
+            duration_ms = int((time.time() - req_ctx.start_time) * 1000)
+            request_data = serialize_request_sync(
+                req_ctx.request,
+                cached_body=req_ctx.cached_body,
+                duration_ms=duration_ms,
+            )
+        except Exception:
+            pass
+        breadcrumbs_raw = get_breadcrumbs()
+        breadcrumbs_list = breadcrumbs_raw if breadcrumbs_raw else None
 
     # Build the payload
     payload = ErrorEventPayload(
         exception_type=exception_type,
         exception_value=exception_value,
         traceback=frames,
+        request_data=request_data,
         environment=environment,
+        breadcrumbs=breadcrumbs_list,
         service=hub.config.service,
         level="error",
         timestamp=_utc_now_ms(),

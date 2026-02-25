@@ -35,7 +35,15 @@ async def ok():
 @app.get("/users/{user_id}")
 async def get_user(user_id: int):
     users = {1: "Alice", 2: "Bob"}
+    logging.debug("get user debug")
+    logging.info("get user info")
+    logging.warning("get user warning")
+    logging.error("get user error")
     if user_id not in users:
+        try:
+            raise LookupError(f"User {user_id} not found")
+        except LookupError as e:
+            beacon_sdk.capture_exception(e)
         raise HTTPException(status_code=404, detail=f"User {user_id} not found")
     return {"user": users[user_id]}
 
@@ -170,7 +178,19 @@ def finalize_order(user, product, quantity, final_total, address):
     logging.info("Order finalized", extra={"order": serialized})
     return order
 
-
+# {
+#   "user_id": 1,
+#   "product_id": 1,
+#   "quantity": 1,
+#   "coupon_code": "SAVE10",
+#   "shipping_address": {
+#     "street":"test",
+#     "city":"test",
+#     "zip":"test",
+#     "country":"US",
+#     "additionalProp1": {}
+#   }
+# }
 @app.post("/order")
 async def create_order(body: OrderRequest):
     logging.info(

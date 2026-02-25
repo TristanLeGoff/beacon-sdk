@@ -10,8 +10,11 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from beacon_sdk.breadcrumbs import (
+    RequestContext,
     clear_breadcrumbs,
+    clear_request_context,
     get_breadcrumbs,
+    set_request_context,
     start_request_breadcrumbs,
 )
 from beacon_sdk.hub import Hub
@@ -48,6 +51,12 @@ class BeaconMiddleware(BaseHTTPMiddleware):
 
         token = start_request_breadcrumbs()
         self._request_start = time.perf_counter()
+        req_ctx = RequestContext(
+            request=request,
+            cached_body=self._cached_body,
+            start_time=self._request_start,
+        )
+        req_token = set_request_context(req_ctx)
         try:
             response = await call_next(request)
             if self._should_capture_http_error(hub, response.status_code):
@@ -57,6 +66,7 @@ class BeaconMiddleware(BaseHTTPMiddleware):
             await self._capture(hub, request, exc)
             raise
         finally:
+            clear_request_context(req_token)
             clear_breadcrumbs(token)
             self._cached_body = None
 

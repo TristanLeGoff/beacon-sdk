@@ -1,9 +1,14 @@
-"""Request-scoped breadcrumb collector using contextvars."""
+"""Request-scoped breadcrumb collector and request context using contextvars."""
 
 from __future__ import annotations
 
 import contextvars
+import dataclasses
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
 
 from beacon_sdk.types import Breadcrumb
 
@@ -12,6 +17,40 @@ _MAX_BREADCRUMBS = 100
 _breadcrumbs_var: contextvars.ContextVar[list[Breadcrumb]] = contextvars.ContextVar(
     "beacon_breadcrumbs"
 )
+
+
+# ---------------------------------------------------------------------------
+# Request context (set by middleware, read by capture_exception)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(slots=True)
+class RequestContext:
+    """Holds the current request state during middleware dispatch."""
+
+    request: Request
+    cached_body: bytes | None
+    start_time: float
+
+
+_request_ctx_var: contextvars.ContextVar[RequestContext | None] = contextvars.ContextVar(
+    "beacon_request_ctx", default=None
+)
+
+
+def set_request_context(ctx: RequestContext) -> contextvars.Token:
+    """Store the current request context. Returns a token for reset."""
+    return _request_ctx_var.set(ctx)
+
+
+def get_request_context() -> RequestContext | None:
+    """Return the current request context, or None if outside a request."""
+    return _request_ctx_var.get()
+
+
+def clear_request_context(token: contextvars.Token) -> None:
+    """Reset the request context using the token from set_request_context."""
+    _request_ctx_var.reset(token)
 
 
 def start_request_breadcrumbs() -> contextvars.Token:

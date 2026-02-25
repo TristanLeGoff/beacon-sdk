@@ -211,6 +211,46 @@ async def serialize_request(
     )
 
 
+def serialize_request_sync(
+    request: Request,
+    *,
+    cached_body: bytes | None = None,
+    duration_ms: int | None = None,
+) -> RequestData:
+    """Synchronous version of serialize_request.
+
+    Used by capture_exception() when called from an async context where
+    run_until_complete is not available. Uses cached_body only (no await).
+    """
+    headers: dict[str, str] = {}
+    for key, value in request.headers.items():
+        if key.lower() in _SENSITIVE_HEADERS:
+            headers[key] = "[Filtered]"
+        else:
+            headers[key] = value
+
+    query_string = str(request.url.query) if request.url.query else None
+
+    body: str | None = None
+    if cached_body and len(cached_body) <= _MAX_BODY_SIZE:
+        body = cached_body.decode("utf-8", errors="replace")
+
+    route_path: str | None = None
+    if "route" in request.scope:
+        route_obj = request.scope["route"]
+        route_path = getattr(route_obj, "path", None)
+
+    return RequestData(
+        method=request.method,
+        url=str(request.url),
+        route=route_path,
+        headers=headers,
+        query_string=query_string,
+        body=body,
+        duration_ms=duration_ms,
+    )
+
+
 def serialize_environment() -> EnvironmentData:
     """Capture runtime environment information."""
     return EnvironmentData(

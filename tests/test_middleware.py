@@ -10,7 +10,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 from starlette.testclient import TestClient
+
+import beacon_sdk
 
 from beacon_sdk.dsn import Dsn
 from beacon_sdk.hub import Hub, HubConfig
@@ -95,6 +98,14 @@ def create_test_app() -> FastAPI:
     @app.get("/gone")
     async def gone():
         raise HTTPException(status_code=410, detail="Gone")
+
+    @app.get("/manual-capture")
+    async def manual_capture():
+        try:
+            raise LookupError("item not found")
+        except LookupError as e:
+            beacon_sdk.capture_exception(e)
+        raise HTTPException(status_code=404, detail="Not found")
 
     return app
 
@@ -676,3 +687,68 @@ class TestHttpErrorCapture:
         mock.send.assert_called_once()
         envelope = mock.send.call_args[0][0]
         assert envelope.payload["extra"]["status_code"] == 401
+
+
+# ---------------------------------------------------------------------------
+# capture_exception() with request context tests
+# ---------------------------------------------------------------------------
+
+
+class TestCaptureExceptionWithRequestContext:
+    def test_includes_request_data(self, mock_transport):
+        """capture_exception inside a request should include request_data."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/manual-capture?q=test")
+
+        assert response.status_code == 404
+        # capture_exception sends error event, then middleware captures 4xx (if enabled)
+        # With default config (capture_http_errors=False), only the manual capture fires
+        mock_transport.send.assert_called_once()
+        envelope = mock_transport.send.call_args[0][0]
+        assert envelope.url == "http://localhost:8005/ingest/errors"
+
+        payload = envelope.payload
+        assert payload["exception_type"] == "LookupError"
+        assert payload["exception_value"] == "item not found"
+        assert "request_data" in payload
+        assert payload["request_data"]["method"] == "GET"
+        assert "/manual-capture" in payload["request_data"]["url"]
+        assert payload["request_data"]["query_string"] == "q=test"
+
+    def test_includes_duration(self, mock_transport):
+        """capture_exception inside a request should include duration_ms."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/manual-capture")
+
+        envelope = mock_transport.send.call_args[0][0]
+        assert isinstance(envelope.payload["request_data"]["duration_ms"], int)
+
+    def test_no_request_data_outside_request(self, mock_transport):
+        """capture_exception outside a request should have no request_data."""
+        try:
+            raise ValueError("standalone")
+        except ValueError as e:
+            beacon_sdk.capture_exception(e)
+
+        envelope = mock_transport.send.call_args[0][0]
+        assert "request_data" not in envelope.payload
+
+    def test_includes_service(self, mock_transport):
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/manual-capture")
+
+        envelope = mock_transport.send.call_args[0][0]
+        assert envelope.payload["service"] == "test-svc"
+
+    def test_sanitizes_headers(self, mock_transport):
+        """Request headers should be sanitized in manual captures too."""
+        app = create_test_app()
+        client = TestClient(app, raise_server_exceptions=False)
+        client.get("/manual-capture", headers={"Authorization": "Bearer secret"})
+
+        envelope = mock_transport.send.call_args[0][0]
+        headers = envelope.payload["request_data"]["headers"]
+        assert headers["authorization"] == "[Filtered]"
