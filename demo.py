@@ -2,10 +2,19 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 import beacon_sdk
 import logging
+import json
 
 
 class DivideRequest(BaseModel):
     number: float
+
+
+class OrderRequest(BaseModel):
+    user_id: int | None = None
+    product_id: int
+    quantity: int = 1
+    coupon_code: str | None = None
+    shipping_address: dict | None = None
 
 app = FastAPI()
 
@@ -54,3 +63,132 @@ async def divide(body: DivideRequest):
     logging.info("Info Divide")
     result = divider(100, number)
     return {"result": result}
+
+
+# --- Complex order processing endpoint ---
+
+PRODUCTS_DB = {
+    1: {"name": "Wireless Keyboard", "price": 59.99, "stock": 10},
+    2: {"name": "USB-C Hub", "price": 34.50, "stock": 0},
+    3: {"name": "Monitor Stand", "price": 89.99, "stock": 3},
+    4: {"name": "Mechanical Switch Pack", "price": 12.00, "stock": 500},
+}
+
+COUPONS_DB = {
+    "SAVE10": {"discount_pct": 10, "min_total": 50.0},
+    "HALF": {"discount_pct": 50, "min_total": 100.0},
+    "FREE": {"discount_pct": 100, "min_total": 0},
+    "BROKEN": None,
+}
+
+USERS_DB = {
+    1: {"name": "Alice", "email": "alice@example.com", "verified": True},
+    2: {"name": "Bob", "email": None, "verified": True},
+    3: {"name": "Charlie", "email": "charlie@example.com", "verified": False},
+}
+
+
+def lookup_user(user_id):
+    user = USERS_DB[user_id]
+    if not user["verified"]:
+        raise PermissionError(f"User {user['name']} (id={user_id}) is not verified")
+    return user
+
+
+def resolve_product(product_id):
+    if product_id not in PRODUCTS_DB:
+        raise LookupError(f"Product with id={product_id} does not exist")
+    return PRODUCTS_DB[product_id]
+
+
+def check_stock(product, quantity):
+    available = product["stock"]
+    if available < quantity:
+        raise RuntimeError(
+            f"Insufficient stock for '{product['name']}': "
+            f"requested {quantity}, only {available} available"
+        )
+
+
+def apply_coupon(coupon_code, subtotal):
+    if coupon_code not in COUPONS_DB:
+        raise KeyError(f"Unknown coupon code: '{coupon_code}'")
+    coupon = COUPONS_DB[coupon_code]
+    discount_pct = coupon["discount_pct"]
+    min_total = coupon["min_total"]
+    if subtotal < min_total:
+        raise ValueError(
+            f"Coupon '{coupon_code}' requires a minimum total of "
+            f"${min_total:.2f}, but subtotal is ${subtotal:.2f}"
+        )
+    discount = subtotal * (discount_pct / 100)
+    return round(subtotal - discount, 2)
+
+
+def validate_shipping_address(address):
+    required_fields = ["street", "city", "zip", "country"]
+    missing = [f for f in required_fields if f not in address]
+    if missing:
+        raise ValueError(f"Shipping address missing required fields: {missing}")
+    zip_code = address["zip"]
+    if not isinstance(zip_code, str) or len(zip_code) < 3:
+        raise TypeError(f"Invalid zip code format: {zip_code!r}")
+
+
+def compute_shipping_cost(address, total_weight):
+    country = address["country"]
+    rates = {"US": 5.99, "CA": 9.99, "FR": 12.50, "GB": 11.00}
+    if country not in rates:
+        raise NotImplementedError(f"Shipping to '{country}' is not supported")
+    base = rates[country]
+    return round(base + (total_weight * 0.50), 2)
+
+
+def finalize_order(user, product, quantity, final_total, address):
+    order = {
+        "user": user["name"],
+        "product": product["name"],
+        "quantity": quantity,
+        "total": final_total,
+        "shipping_to": f"{address['city']}, {address['country']}",
+    }
+    serialized = json.dumps(order)
+    logging.info("Order finalized", extra={"order": serialized})
+    return order
+
+
+@app.post("/order")
+async def create_order(body: OrderRequest):
+    logging.info(
+        "Processing order",
+        extra={"product_id": body.product_id, "quantity": body.quantity},
+    )
+
+    # Step 1: user authentication
+    user = lookup_user(body.user_id)
+
+    # Step 2: product resolution
+    product = resolve_product(body.product_id)
+
+    # Step 3: stock verification
+    check_stock(product, body.quantity)
+
+    # Step 4: price calculation
+    subtotal = round(product["price"] * body.quantity, 2)
+
+    # Step 5: coupon application
+    if body.coupon_code:
+        subtotal = apply_coupon(body.coupon_code, subtotal)
+
+    # Step 6: shipping validation
+    address = body.shipping_address or {"street": "1 Main St", "city": "Default", "zip": "00000", "country": "US"}
+    validate_shipping_address(address)
+
+    # Step 7: shipping cost
+    total_weight = body.quantity * 0.5
+    shipping = compute_shipping_cost(address, total_weight)
+    final_total = round(subtotal + shipping, 2)
+
+    # Step 8: finalize
+    order = finalize_order(user, product, body.quantity, final_total, address)
+    return {"status": "confirmed", "order": order}

@@ -100,13 +100,25 @@ class BreadcrumbLogHandler(_logging.Handler):
             return
         self._beacon_internal = True
         try:
+            data: dict | None = self._build_data(record)
             add_breadcrumb(
                 category="log",
                 message=record.getMessage(),
                 level=record.levelname.lower(),
-                data={"logger": record.name} if record.name != "root" else None,
+                data=data,
             )
         except Exception:
             self.handleError(record)
         finally:
             self._beacon_internal = False
+
+    @staticmethod
+    def _build_data(record: _logging.LogRecord) -> dict | None:
+        """Build breadcrumb data from the log record's extra fields."""
+        data: dict = {}
+        if record.name != "root":
+            data["logger"] = record.name
+        for key, value in record.__dict__.items():
+            if key not in _STANDARD_LOG_RECORD_ATTRS and not key.startswith("_"):
+                data[key] = value
+        return data if data else None

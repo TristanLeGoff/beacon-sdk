@@ -25,6 +25,9 @@ class StackFrame:
     function: str
     locals: dict | None = None
     in_app: bool = True
+    context_line: str | None = None
+    pre_context: list[str] | None = None
+    post_context: list[str] | None = None
 
 
 @dataclasses.dataclass(slots=True)

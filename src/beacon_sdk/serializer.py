@@ -40,6 +40,41 @@ _NON_APP_MARKERS = (
 )
 
 
+_CONTEXT_LINES = 5  # Lines before and after the error line
+
+
+def _read_source_context(
+    filename: str, lineno: int
+) -> tuple[str | None, list[str] | None, list[str] | None]:
+    """Read source context around the given line number.
+
+    Returns:
+        (context_line, pre_context, post_context) or (None, None, None) on failure.
+    """
+    try:
+        import linecache
+
+        lines = linecache.getlines(filename)
+        if not lines or lineno < 1 or lineno > len(lines):
+            return None, None, None
+
+        idx = lineno - 1
+        context_line = lines[idx].rstrip("\n\r")
+
+        start = max(0, idx - _CONTEXT_LINES)
+        end = idx + 1 + _CONTEXT_LINES
+        pre = [ln.rstrip("\n\r") for ln in lines[start:idx]]
+        post = [ln.rstrip("\n\r") for ln in lines[idx + 1 : end]]
+
+        return (
+            context_line,
+            pre if pre else None,
+            post if post else None,
+        )
+    except Exception:
+        return None, None, None
+
+
 def _safe_repr(value: object) -> str:
     """Return a JSON-safe string representation of a value."""
     try:
@@ -97,6 +132,13 @@ def serialize_exception(
         frame = tb.tb_frame
         filename = frame.f_code.co_filename
         in_app = not any(marker in filename for marker in _NON_APP_MARKERS)
+        context_line = None
+        pre_context = None
+        post_context = None
+        if in_app:
+            context_line, pre_context, post_context = _read_source_context(
+                filename, tb.tb_lineno
+            )
         frames.append(
             StackFrame(
                 file=filename,
@@ -104,6 +146,9 @@ def serialize_exception(
                 function=frame.f_code.co_name,
                 locals=_extract_locals(frame) if in_app else None,
                 in_app=in_app,
+                context_line=context_line,
+                pre_context=pre_context,
+                post_context=post_context,
             )
         )
         tb = tb.tb_next

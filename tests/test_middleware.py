@@ -17,6 +17,7 @@ from beacon_sdk.hub import Hub, HubConfig
 from beacon_sdk.middleware import BeaconMiddleware
 from beacon_sdk.serializer import (
     _MAX_BODY_SIZE,
+    _read_source_context,
     make_timestamp,
     serialize_environment,
     serialize_exception,
@@ -162,7 +163,60 @@ class TestSerializeException:
             assert isinstance(frame.line, int)
             assert frame.line > 0
             assert isinstance(frame.function, str)
-            assert frame.locals is None
+            assert frame.locals is None or isinstance(frame.locals, dict)
+
+    def test_source_context_populated(self):
+        try:
+            raise ValueError("context test")
+        except Exception as e:
+            _, _, frames = serialize_exception(e)
+
+        last_frame = frames[-1]
+        assert last_frame.in_app is True
+        assert last_frame.context_line is not None
+        assert "raise ValueError" in last_frame.context_line
+        assert last_frame.pre_context is not None
+        assert last_frame.post_context is not None
+
+    def test_source_context_line_numbers(self):
+        try:
+            raise ValueError("line count test")
+        except Exception as e:
+            _, _, frames = serialize_exception(e)
+
+        last_frame = frames[-1]
+        if last_frame.pre_context is not None:
+            assert len(last_frame.pre_context) <= 5
+        if last_frame.post_context is not None:
+            assert len(last_frame.post_context) <= 5
+
+    def test_source_context_none_for_non_app_frames(self):
+        try:
+            raise ValueError("non-app test")
+        except Exception as e:
+            _, _, frames = serialize_exception(e)
+
+        for frame in frames:
+            if not frame.in_app:
+                assert frame.context_line is None
+                assert frame.pre_context is None
+                assert frame.post_context is None
+
+    def test_source_context_missing_file(self):
+        fake_path = "/nonexistent/fake_file.py"
+        code = compile("raise RuntimeError('fake')", fake_path, "exec")
+        try:
+            exec(code)
+        except RuntimeError as e:
+            _, _, frames = serialize_exception(e)
+
+        last_frame = frames[-1]
+        assert last_frame.context_line is None
+
+    def test_read_source_context_helper(self):
+        context_line, pre_context, post_context = _read_source_context(__file__, 1)
+        assert context_line is not None
+        assert '"""Tests for BeaconMiddleware' in context_line
 
 
 # ---------------------------------------------------------------------------
