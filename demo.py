@@ -73,10 +73,10 @@ def get_current_user(request) -> dict:
 async def profile(request: Request):
     user = get_current_user(request)
 
-    # Link this request's logs to the authenticated user
-    beacon_sdk.set_user(user["id"])
+    # Link this request's logs to the authenticated user and project
+    beacon_sdk.set_extra({"user_id": str(user["id"]), "project_id": "demo-project"})
 
-    logging.info("User accessed profile", extra={"user_id": user["id"]})
+    logging.info("User accessed profile")
     logging.debug("Profile data loaded", extra={"email": user["email"]})
     return {"user_id": user["id"], "username": user["username"], "email": user["email"]}
 
@@ -85,10 +85,10 @@ async def profile(request: Request):
 async def protected_data(request: Request):
     user = get_current_user(request)
 
-    beacon_sdk.set_user(user["id"])
+    beacon_sdk.set_extra({"user_id": str(user["id"]), "project_id": "demo-project"})
 
-    logging.info("Fetching protected data", extra={"user_id": user["id"]})
-    logging.warning("Sensitive data accessed", extra={"user_id": user["id"], "resource": "financial_report"})
+    logging.info("Fetching protected data")
+    logging.warning("Sensitive data accessed", extra={"resource": "financial_report"})
     return {"data": [1, 2, 3], "user": user["username"]}
 
 

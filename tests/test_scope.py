@@ -9,8 +9,7 @@ from beacon_sdk.scope import (
     get_current_scope,
     pop_scope,
     push_scope,
-    set_tag,
-    set_user,
+    set_extra,
 )
 
 
@@ -46,53 +45,47 @@ class TestScopeLifecycle:
         assert get_current_scope() is None
 
 
-class TestSetUser:
-    def test_sets_user_on_active_scope(self):
+class TestSetExtra:
+    def test_sets_extras_on_active_scope(self):
         scope = Scope(trace_id="t1")
         token = push_scope(scope)
         try:
-            set_user("123")
-            assert get_current_scope().user == {"id": "123"}
+            set_extra({"user_id": "123", "project_id": "p1"})
+            assert get_current_scope().extras == {"user_id": "123", "project_id": "p1"}
         finally:
             pop_scope(token)
 
     def test_noop_without_scope(self):
         # Should not raise
-        set_user("123")
+        set_extra({"user_id": "123"})
         assert get_current_scope() is None
 
-    def test_overwrites_previous_user(self):
+    def test_merges_not_replaces(self):
         scope = Scope(trace_id="t1")
         token = push_scope(scope)
         try:
-            set_user("1")
-            set_user("2")
-            assert get_current_scope().user["id"] == "2"
+            set_extra({"user_id": "42"})
+            set_extra({"project_id": "p1"})
+            assert get_current_scope().extras == {"user_id": "42", "project_id": "p1"}
         finally:
             pop_scope(token)
 
-
-class TestSetTag:
-    def test_sets_tag_on_active_scope(self):
+    def test_overwrites_existing_key(self):
         scope = Scope(trace_id="t1")
         token = push_scope(scope)
         try:
-            set_tag("env", "production")
-            assert get_current_scope().tags == {"env": "production"}
+            set_extra({"user_id": "1"})
+            set_extra({"user_id": "2"})
+            assert get_current_scope().extras["user_id"] == "2"
         finally:
             pop_scope(token)
 
-    def test_noop_without_scope(self):
-        set_tag("env", "production")
-        assert get_current_scope() is None
-
-    def test_multiple_tags(self):
+    def test_multiple_keys(self):
         scope = Scope(trace_id="t1")
         token = push_scope(scope)
         try:
-            set_tag("env", "prod")
-            set_tag("region", "us-east")
-            assert get_current_scope().tags == {"env": "prod", "region": "us-east"}
+            set_extra({"env": "prod", "region": "us-east"})
+            assert get_current_scope().extras == {"env": "prod", "region": "us-east"}
         finally:
             pop_scope(token)
 

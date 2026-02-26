@@ -1,4 +1,4 @@
-"""Request-scoped context via contextvars: trace_id, user, HTTP info."""
+"""Request-scoped context via contextvars: trace_id, extras, HTTP info."""
 
 from __future__ import annotations
 
@@ -11,10 +11,9 @@ class Scope:
     """Holds per-request context for log enrichment."""
 
     trace_id: str  # UUID4 hex (32 chars)
-    user: dict | None = None  # {"id": ..., "username": ..., "email": ...}
     http_method: str | None = None
     http_route: str | None = None
-    tags: dict[str, str] = dataclasses.field(default_factory=dict)
+    extras: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 _scope_var: contextvars.ContextVar[Scope | None] = contextvars.ContextVar(
@@ -37,29 +36,16 @@ def pop_scope(token: contextvars.Token) -> None:
     _scope_var.reset(token)
 
 
-def set_user(user_id: str) -> None:
-    """Set user ID on the current scope.
+def set_extra(data: dict[str, str]) -> None:
+    """Merge arbitrary key-value pairs into the current scope's extras.
 
+    These extras are attached to every log in the current request scope.
+    If a key already exists, it is overwritten.
     No-op if no scope is active (i.e. outside a request).
 
     Args:
-        user_id: The user identifier to attach to logs/errors.
+        data: Key-value pairs to merge into the scope extras.
     """
     scope = _scope_var.get()
     if scope is not None:
-        scope.user = {"id": user_id}
-
-
-def set_tag(key: str, value: str) -> None:
-    """Set a tag on the current scope.
-
-    Tags are merged into the log event's extra dict at emit time.
-    No-op if no scope is active.
-
-    Args:
-        key: Tag name.
-        value: Tag value.
-    """
-    scope = _scope_var.get()
-    if scope is not None:
-        scope.tags[key] = value
+        scope.extras.update(data)

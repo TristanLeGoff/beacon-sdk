@@ -142,9 +142,8 @@ class BeaconMiddleware(BaseHTTPMiddleware):
                 payload.trace_id = current_scope.trace_id
                 payload.http_method = current_scope.http_method
                 payload.http_route = current_scope.http_route
-                if current_scope.user:
-                    payload.user_id = str(current_scope.user.get("id", ""))
-                    payload.user_data = current_scope.user
+                if current_scope.extras.get("user_id"):
+                    payload.user_id = str(current_scope.extras["user_id"])
 
             envelope = Envelope(
                 url=hub.dsn.logs_url,

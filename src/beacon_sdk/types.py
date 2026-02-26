@@ -80,7 +80,6 @@ class LogEventPayload:
     # Structured context fields
     trace_id: str | None = None
     user_id: str | None = None
-    user_data: dict | None = None
     caller_file: str | None = None
     caller_function: str | None = None
     caller_line: int | None = None

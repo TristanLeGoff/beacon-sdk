@@ -17,8 +17,7 @@ from beacon_sdk.integrations import setup_integrations, teardown_integrations
 from beacon_sdk.logging import BeaconLogHandler, BreadcrumbLogHandler
 from beacon_sdk.scope import (  # noqa: F401 (re-exported)
     get_current_scope,
-    set_tag,
-    set_user,
+    set_extra,
 )
 from beacon_sdk.serializer import (
     serialize_environment,
@@ -40,8 +39,7 @@ __all__ = [
     "capture_exception",
     "capture_message",
     "add_breadcrumb",
-    "set_user",
-    "set_tag",
+    "set_extra",
     "trace",
     "shutdown",
     "get_middleware",
@@ -222,22 +220,29 @@ def capture_message(message: str, *, level: str = "info") -> None:
     if hub is None:
         return
 
+    # Merge scope extras
+    scope = get_current_scope()
+    extra = None
+    if scope is not None and scope.extras:
+        extra = dict(scope.extras)
+
     payload = LogEventPayload(
         level=level,
         message=message,
         service=hub.config.service,
         timestamp=_utc_now_ms(),
+        extra=extra or None,
     )
 
-    # Enrich with scope context (trace_id, user, HTTP)
-    scope = get_current_scope()
+    # Enrich with scope context (trace_id, HTTP)
     if scope is not None:
         payload.trace_id = scope.trace_id
         payload.http_method = scope.http_method
         payload.http_route = scope.http_route
-        if scope.user:
-            payload.user_id = str(scope.user.get("id", ""))
-            payload.user_data = scope.user
+
+    # Promote user_id from extras to dedicated field
+    if extra and "user_id" in extra:
+        payload.user_id = str(extra["user_id"])
 
     envelope = Envelope(
         url=hub.dsn.logs_url,

@@ -59,28 +59,37 @@ class BeaconLogHandler(_logging.Handler):
 
     def _handle_record(self, hub: Hub, record: _logging.LogRecord) -> None:
         """Build a LogEventPayload from the record and send it."""
+        log_extra = self._extract_extra(record)
+
+        # Merge scope extras underneath per-log extras (scope first, per-log overrides)
+        scope = get_current_scope()
+        if scope is not None and scope.extras:
+            merged = {**scope.extras, **(log_extra or {})}
+        else:
+            merged = log_extra
+
         payload = LogEventPayload(
             level=record.levelname.lower(),
             message=self.format(record),
             timestamp=int(record.created * 1000),
             service=hub.config.service,
             logger_name=record.name,
-            extra=self._extract_extra(record),
+            extra=merged or None,
             # Caller info from LogRecord (zero-cost, no inspect needed)
             caller_file=record.pathname,
             caller_function=record.funcName,
             caller_line=record.lineno,
         )
 
-        # Enrich with scope context (trace_id, user, HTTP)
-        scope = get_current_scope()
+        # Enrich with scope context (trace_id, HTTP)
         if scope is not None:
             payload.trace_id = scope.trace_id
             payload.http_method = scope.http_method
             payload.http_route = scope.http_route
-            if scope.user:
-                payload.user_id = str(scope.user.get("id", ""))
-                payload.user_data = scope.user
+
+        # Promote user_id from merged extras to dedicated field
+        if merged and "user_id" in merged:
+            payload.user_id = str(merged["user_id"])
 
         envelope = Envelope(
             url=hub.dsn.logs_url,

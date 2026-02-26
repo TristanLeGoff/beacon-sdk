@@ -19,7 +19,7 @@ from beacon_sdk.scope import (
     get_current_scope,
     pop_scope,
     push_scope,
-    set_user,
+    set_extra,
 )
 
 DSN = "http://localhost:8005/ingest/550e8400-e29b-41d4-a716-446655440000?key=testkey123"
@@ -70,19 +70,48 @@ class TestLogHandlerEnrichment:
         assert payload["http_method"] == "GET"
         assert payload["http_route"] == "/api/test"
 
-    def test_log_with_scope_and_user(self, hub: Hub, logger: logging.Logger):
-        """Log emitted after set_user has user_id and user_data."""
+    def test_log_with_scope_and_extra_user_id(self, hub: Hub, logger: logging.Logger):
+        """Log emitted after set_extra with user_id has user_id promoted."""
         scope = Scope(trace_id="t1")
         token = push_scope(scope)
         try:
-            set_user("user-42")
+            set_extra({"user_id": "user-42"})
             logger.warning("with user")
         finally:
             pop_scope(token)
 
         payload = hub.transport.send.call_args[0][0].payload
         assert payload["user_id"] == "user-42"
-        assert payload["user_data"] == {"id": "user-42"}
+        assert payload["extra"]["user_id"] == "user-42"
+
+    def test_scope_extras_merged_into_log_extra(self, hub: Hub, logger: logging.Logger):
+        """Scope extras appear in the log payload's extra dict."""
+        scope = Scope(trace_id="t1")
+        token = push_scope(scope)
+        try:
+            set_extra({"user_id": "42", "project_id": "p1"})
+            logger.warning("msg", extra={"request_id": "r1"})
+        finally:
+            pop_scope(token)
+
+        payload = hub.transport.send.call_args[0][0].payload
+        assert payload["extra"]["user_id"] == "42"
+        assert payload["extra"]["project_id"] == "p1"
+        assert payload["extra"]["request_id"] == "r1"
+
+    def test_per_log_extra_overrides_scope_extra(self, hub: Hub, logger: logging.Logger):
+        """Per-log extra value wins over scope-level extra for the same key."""
+        scope = Scope(trace_id="t1")
+        token = push_scope(scope)
+        try:
+            set_extra({"user_id": "scope-user"})
+            logger.warning("msg", extra={"user_id": "override"})
+        finally:
+            pop_scope(token)
+
+        payload = hub.transport.send.call_args[0][0].payload
+        assert payload["extra"]["user_id"] == "override"
+        assert payload["user_id"] == "override"
 
     def test_log_without_scope_has_caller_only(self, hub: Hub, logger: logging.Logger):
         """Log emitted outside a scope gets caller_* but no trace_id/user."""
@@ -118,7 +147,7 @@ class TestCaptureMessageWithScope:
         scope = Scope(trace_id="cm-trace", http_method="POST", http_route="/api/users")
         token = push_scope(scope)
         try:
-            set_user("99")
+            set_extra({"user_id": "99"})
             beacon_sdk.capture_message("manual log", level="info")
         finally:
             pop_scope(token)
@@ -160,12 +189,12 @@ def create_scope_test_app() -> FastAPI:
             "http_route": scope.http_route,
         }
 
-    @app.get("/with-user")
-    async def with_user():
-        set_user("u1")
+    @app.get("/with-extra")
+    async def with_extra():
+        set_extra({"user_id": "u1"})
         scope = get_current_scope()
         return {
-            "user": scope.user if scope else None,
+            "extras": scope.extras if scope else None,
         }
 
     @app.get("/fail-with-scope")
@@ -215,11 +244,11 @@ class TestMiddlewareScopeLifecycle:
         assert response.status_code == 500
         assert get_current_scope() is None
 
-    def test_set_user_during_request(self, hub: Hub):
-        """set_user() works inside a middleware-managed scope."""
+    def test_set_extra_during_request(self, hub: Hub):
+        """set_extra() works inside a middleware-managed scope."""
         app = create_scope_test_app()
         client = TestClient(app, raise_server_exceptions=False)
-        response = client.get("/with-user")
+        response = client.get("/with-extra")
 
         data = response.json()
-        assert data["user"] == {"id": "u1"}
+        assert data["extras"] == {"user_id": "u1"}
