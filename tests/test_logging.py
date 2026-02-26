@@ -236,7 +236,12 @@ def test_payload_matches_ingest_schema(
     envelope = hub.transport.send.call_args[0][0]
     payload = envelope.payload
 
-    allowed_keys = {"level", "message", "service", "logger_name", "extra", "timestamp"}
+    allowed_keys = {
+        "level", "message", "service", "logger_name", "extra", "timestamp",
+        "trace_id", "user_id", "user_data",
+        "caller_file", "caller_function", "caller_line",
+        "http_method", "http_route",
+    }
     assert set(payload.keys()).issubset(allowed_keys)
 
     # Required keys must be present

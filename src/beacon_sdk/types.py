@@ -77,6 +77,15 @@ class LogEventPayload:
     service: str | None = None
     logger_name: str | None = None
     extra: dict | None = None
+    # Structured context fields
+    trace_id: str | None = None
+    user_id: str | None = None
+    user_data: dict | None = None
+    caller_file: str | None = None
+    caller_function: str | None = None
+    caller_line: int | None = None
+    http_method: str | None = None
+    http_route: str | None = None
 
 
 def to_dict(payload: ErrorEventPayload | LogEventPayload) -> dict:

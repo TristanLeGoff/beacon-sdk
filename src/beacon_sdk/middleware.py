@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
+from starlette.routing import Match
 
 from beacon_sdk.breadcrumbs import (
     RequestContext,
@@ -18,6 +20,7 @@ from beacon_sdk.breadcrumbs import (
     start_request_breadcrumbs,
 )
 from beacon_sdk.hub import Hub
+from beacon_sdk.scope import Scope, get_current_scope, pop_scope, push_scope
 from beacon_sdk.serializer import (
     make_timestamp,
     serialize_environment,
@@ -57,6 +60,24 @@ class BeaconMiddleware(BaseHTTPMiddleware):
             start_time=self._request_start,
         )
         req_token = set_request_context(req_ctx)
+
+        # Push request-scoped context (trace_id, HTTP info).
+        # With BaseHTTPMiddleware, request.scope["route"] is not yet set
+        # before call_next(), so we resolve the route manually.
+        route_path: str | None = None
+        for route in request.app.routes:
+            match, _ = route.matches(request.scope)
+            if match == Match.FULL:
+                route_path = getattr(route, "path", None)
+                break
+
+        scope = Scope(
+            trace_id=uuid.uuid4().hex,
+            http_method=request.method,
+            http_route=route_path,
+        )
+        scope_token = push_scope(scope)
+
         try:
             response = await call_next(request)
             if self._should_capture_http_error(hub, response.status_code):
@@ -66,6 +87,7 @@ class BeaconMiddleware(BaseHTTPMiddleware):
             await self._capture(hub, request, exc)
             raise
         finally:
+            pop_scope(scope_token)
             clear_request_context(req_token)
             clear_breadcrumbs(token)
             self._cached_body = None
@@ -113,6 +135,16 @@ class BeaconMiddleware(BaseHTTPMiddleware):
                     "duration_ms": request_data.duration_ms,
                 },
             )
+
+            # Enrich with scope context
+            current_scope = get_current_scope()
+            if current_scope is not None:
+                payload.trace_id = current_scope.trace_id
+                payload.http_method = current_scope.http_method
+                payload.http_route = current_scope.http_route
+                if current_scope.user:
+                    payload.user_id = str(current_scope.user.get("id", ""))
+                    payload.user_data = current_scope.user
 
             envelope = Envelope(
                 url=hub.dsn.logs_url,

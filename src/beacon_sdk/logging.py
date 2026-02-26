@@ -6,6 +6,7 @@ import logging as _logging
 
 from beacon_sdk.breadcrumbs import add_breadcrumb
 from beacon_sdk.hub import Hub
+from beacon_sdk.scope import get_current_scope
 from beacon_sdk.transport import Envelope
 from beacon_sdk.types import LogEventPayload, to_dict
 
@@ -65,7 +66,21 @@ class BeaconLogHandler(_logging.Handler):
             service=hub.config.service,
             logger_name=record.name,
             extra=self._extract_extra(record),
+            # Caller info from LogRecord (zero-cost, no inspect needed)
+            caller_file=record.pathname,
+            caller_function=record.funcName,
+            caller_line=record.lineno,
         )
+
+        # Enrich with scope context (trace_id, user, HTTP)
+        scope = get_current_scope()
+        if scope is not None:
+            payload.trace_id = scope.trace_id
+            payload.http_method = scope.http_method
+            payload.http_route = scope.http_route
+            if scope.user:
+                payload.user_id = str(scope.user.get("id", ""))
+                payload.user_data = scope.user
 
         envelope = Envelope(
             url=hub.dsn.logs_url,

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 import beacon_sdk
 import httpx
@@ -17,6 +17,11 @@ class OrderRequest(BaseModel):
     coupon_code: str | None = None
     shipping_address: dict | None = None
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
 app = FastAPI()
 
 beacon_sdk.init(
@@ -25,6 +30,66 @@ beacon_sdk.init(
     capture_http_errors=True,
 )
 app.add_middleware(beacon_sdk.get_middleware())
+
+
+# --- Simple auth system ---
+
+AUTH_USERS = {
+    "alice": {"id": 1, "username": "alice", "email": "alice@example.com", "password": "password123"},
+    "bob": {"id": 2, "username": "bob", "email": "bob@example.com", "password": "secret456"},
+}
+
+# In-memory token store (token -> user dict)
+TOKENS: dict[str, dict] = {}
+
+
+@app.post("/login")
+async def login(body: LoginRequest):
+    user = AUTH_USERS.get(body.username)
+    if not user or user["password"] != body.password:
+        logging.warning("Failed login attempt", extra={"username": body.username})
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    import uuid
+    token = uuid.uuid4().hex
+    TOKENS[token] = {"id": user["id"], "username": user["username"], "email": user["email"]}
+    logging.info("User logged in", extra={"user_id": user["id"], "username": user["username"]})
+    return {"token": token, "user": user["username"]}
+
+
+def get_current_user(request) -> dict:
+    """Extract and validate token from Authorization header."""
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
+    token = auth[7:]
+    user = TOKENS.get(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return user
+
+
+@app.get("/profile")
+async def profile(request: Request):
+    user = get_current_user(request)
+
+    # Link this request's logs to the authenticated user
+    beacon_sdk.set_user(user["id"])
+
+    logging.info("User accessed profile", extra={"user_id": user["id"]})
+    logging.debug("Profile data loaded", extra={"email": user["email"]})
+    return {"user_id": user["id"], "username": user["username"], "email": user["email"]}
+
+
+@app.get("/protected/data")
+async def protected_data(request: Request):
+    user = get_current_user(request)
+
+    beacon_sdk.set_user(user["id"])
+
+    logging.info("Fetching protected data", extra={"user_id": user["id"]})
+    logging.warning("Sensitive data accessed", extra={"user_id": user["id"], "resource": "financial_report"})
+    return {"data": [1, 2, 3], "user": user["username"]}
 
 
 @app.get("/ok")

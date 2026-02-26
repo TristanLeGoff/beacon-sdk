@@ -15,6 +15,11 @@ from beacon_sdk.dsn import Dsn, InvalidDsnError  # noqa: F401 (re-exported)
 from beacon_sdk.hub import Hub, HubConfig
 from beacon_sdk.integrations import setup_integrations, teardown_integrations
 from beacon_sdk.logging import BeaconLogHandler, BreadcrumbLogHandler
+from beacon_sdk.scope import (  # noqa: F401 (re-exported)
+    get_current_scope,
+    set_tag,
+    set_user,
+)
 from beacon_sdk.serializer import (
     serialize_environment,
     serialize_exception,
@@ -35,6 +40,8 @@ __all__ = [
     "capture_exception",
     "capture_message",
     "add_breadcrumb",
+    "set_user",
+    "set_tag",
     "trace",
     "shutdown",
     "get_middleware",
@@ -221,6 +228,16 @@ def capture_message(message: str, *, level: str = "info") -> None:
         service=hub.config.service,
         timestamp=_utc_now_ms(),
     )
+
+    # Enrich with scope context (trace_id, user, HTTP)
+    scope = get_current_scope()
+    if scope is not None:
+        payload.trace_id = scope.trace_id
+        payload.http_method = scope.http_method
+        payload.http_route = scope.http_route
+        if scope.user:
+            payload.user_id = str(scope.user.get("id", ""))
+            payload.user_data = scope.user
 
     envelope = Envelope(
         url=hub.dsn.logs_url,
