@@ -16,6 +16,12 @@ _STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
     _logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()
 ) | frozenset({"message", "asctime"})
 
+# structlog event_dict keys that are already represented in LogEventPayload
+# fields and should NOT be duplicated into extra.
+_STRUCTLOG_META_KEYS: frozenset[str] = frozenset(
+    {"event", "level", "logger", "timestamp", "_record", "_from_structlog"}
+)
+
 
 class BeaconLogHandler(_logging.Handler):
     """A logging.Handler that forwards log records to the Beacon platform.
@@ -59,18 +65,38 @@ class BeaconLogHandler(_logging.Handler):
 
     def _handle_record(self, hub: Hub, record: _logging.LogRecord) -> None:
         """Build a LogEventPayload from the record and send it."""
+        # Detect structlog records: wrap_for_formatter sets record.msg to the
+        # event_dict (a dict).  Extract "event" as the message and put the
+        # remaining keys into extra so they are filterable in Beacon.
+        structlog_extra: dict | None = None
+        if isinstance(record.msg, dict):
+            event_dict: dict = record.msg
+            message = str(event_dict.get("event", ""))
+            structlog_extra = {
+                k: v
+                for k, v in event_dict.items()
+                if k not in _STRUCTLOG_META_KEYS
+            }
+            if not structlog_extra:
+                structlog_extra = None
+        else:
+            message = self.format(record)
+
         log_extra = self._extract_extra(record)
 
-        # Merge scope extras underneath per-log extras (scope first, per-log overrides)
+        # Layer extras: scope (lowest) < structlog context < per-log extra (highest)
         scope = get_current_scope()
+        merged: dict | None = None
         if scope is not None and scope.extras:
-            merged = {**scope.extras, **(log_extra or {})}
-        else:
-            merged = log_extra
+            merged = dict(scope.extras)
+        if structlog_extra:
+            merged = {**(merged or {}), **structlog_extra}
+        if log_extra:
+            merged = {**(merged or {}), **log_extra}
 
         payload = LogEventPayload(
             level=record.levelname.lower(),
-            message=self.format(record),
+            message=message,
             timestamp=int(record.created * 1000),
             service=hub.config.service,
             logger_name=record.name,
@@ -145,10 +171,16 @@ class BreadcrumbLogHandler(_logging.Handler):
             return
         self._beacon_internal = True
         try:
-            data: dict | None = self._build_data(record)
+            # Detect structlog: record.msg is a dict with "event" key
+            if isinstance(record.msg, dict):
+                message = str(record.msg.get("event", ""))
+                data = self._build_data_structlog(record)
+            else:
+                message = record.getMessage()
+                data = self._build_data(record)
             add_breadcrumb(
                 category="log",
-                message=record.getMessage(),
+                message=message,
                 level=record.levelname.lower(),
                 data=data,
             )
@@ -166,4 +198,16 @@ class BreadcrumbLogHandler(_logging.Handler):
         for key, value in record.__dict__.items():
             if key not in _STANDARD_LOG_RECORD_ATTRS and not key.startswith("_"):
                 data[key] = value
+        return data if data else None
+
+    @staticmethod
+    def _build_data_structlog(record: _logging.LogRecord) -> dict | None:
+        """Build breadcrumb data from a structlog event_dict record."""
+        data: dict = {}
+        if record.name != "root":
+            data["logger"] = record.name
+        if isinstance(record.msg, dict):
+            for k, v in record.msg.items():
+                if k not in _STRUCTLOG_META_KEYS:
+                    data[k] = v
         return data if data else None
